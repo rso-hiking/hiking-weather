@@ -1,0 +1,28 @@
+[project]
+name = "hiking-weather"
+version = "0.1.0"
+description = "Weather service of the hiking planner: forecasts from Open-Meteo, cached in its own database"
+readme = "README.md"
+authors = [
+    { name = "JavaTerminator20", email = "mm06682@student.uni-lj.si" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "fastapi>=0.168.1",
+    "httpx>=0.29.0",
+    "psycopg[binary]>=3.3.10",
+    "pydantic-settings[yaml]>=2.16.4",
+    "sqlalchemy>=2.1.10",
+    "uvicorn[standard]>=0.57.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]   # lets tests "import app" (we are not an installed package)
