@@ -1,0 +1,128 @@
+# Deployment: keeps replicaCount pods of the weather service running. If a pod crashes or its node
+# disappears, the Deployment creates a new one. Changing the pod template (e.g. a new image
+# tag) replaces the pods one by one (rolling update), so the service stays reachable.
+{{- /* Secret with DATABASE_URL; empty = no database (in-memory mode). See _helpers.tpl. */}}
+{{- $dbSecret := include "weather.dbSecretName" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # The release name, so: helm install weather ... -> Deployment "weather"
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "weather.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # Which pods belong to this Deployment. Must match the pod labels below.
+  # "component: api" keeps them apart from the database pods this chart will also run.
+  selector:
+    matchLabels:
+      {{- include "weather.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  # Template for every pod the Deployment creates.
+  template:
+    metadata:
+      labels:
+        {{- include "weather.labels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+      annotations:
+        # A hash of the rendered ConfigMap. The app reads its config only at startup, so after a
+        # config change the pods must restart. When a value changes, this hash changes, so the
+        # pod template changes, and Kubernetes replaces the pods (rolling update) by itself.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        # Refuse to start a container that would run as root. Our image runs as user 10001
+        # (USER in the Dockerfile; a number, so Kubernetes can check it).
+        runAsNonRoot: true
+      {{- if $dbSecret }}
+      # initContainers run one after another, each to the end, BEFORE the app container starts.
+      # If one fails, Kubernetes runs it again (with growing pauses) and the app does not start.
+      # They do the job of Compose's weather-migrate + depends_on. (No seed step: a cache
+      # starts empty and fills itself.)
+      initContainers:
+        {{- if .Values.postgresql.enabled }}
+        # 1. Wait until the in-cluster database accepts connections (only it can be "not there
+        #    yet"; a managed prod database is always running).
+        - name: wait-for-db
+          # Same image as the database: it contains the pg_isready tool.
+          image: {{ .Values.postgresql.image }}
+          command:
+            - sh
+            - -c
+            - until pg_isready -h {{ .Release.Name }}-postgresql -p 5432 -U weather; do echo "waiting for the database"; sleep 2; done
+          securityContext:
+            # This image runs as root by default, which runAsNonRoot forbids; 999 is its
+            # "postgres" user.
+            runAsUser: 999
+            allowPrivilegeEscalation: false
+        {{- end }}
+        # 2. Bring the schema up to date. Does nothing if it already is, so it can run on every
+        #    pod start. Same image as the app, so code and migrations always belong together.
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["alembic", "upgrade", "head"]
+          env:
+            {{- include "weather.databaseEnv" . | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+      {{- end }}
+      containers:
+        - name: weather
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if $dbSecret }}
+          # Without DATABASE_URL the app keeps its cache in memory (app/main.py).
+          env:
+            {{- include "weather.databaseEnv" . | nindent 12 }}
+          {{- end }}
+          # The ConfigMap's app.yaml appears as the file /config/app.yaml (read-only).
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+          ports:
+            # The port uvicorn listens on (CMD in the Dockerfile). The name lets the probes
+            # and the Service refer to it as "http".
+            - name: http
+              containerPort: 8000
+          securityContext:
+            # The process may never gain more rights than it started with (e.g. via sudo).
+            allowPrivilegeEscalation: false
+          # Startup: "has the app finished starting?" Until it succeeds once, Kubernetes does
+          # NOT run the other two probes, so a slow start isn't mistaken for a hung process.
+          # Allows up to 30 x 2 s = 60 s; never passing in that time = restart.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          # Liveness: "is the process still working?" After 3 failed checks in a row (every
+          # 10 s) Kubernetes restarts the container. Only the process, never the database:
+          # restarting the app wouldn't fix a database outage.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+          # Readiness: "may this pod get traffic?" While it fails, the Service sends no
+          # requests to the pod (it is Running, but 0/1 Ready); nothing is restarted.
+          # /health/ready runs "SELECT 1" on the database (503 when that fails), so a pod
+          # without its database stops getting requests within ~10 s (2 x 5 s) and gets them
+          # again as soon as the database answers. Open-Meteo is NOT checked: it's outside the
+          # cluster, and without it we can still answer from the cache.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            failureThreshold: 2
+            # The check may wait up to 3 s for the database (connect_timeout in session.py).
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-config

@@ -1,0 +1,92 @@
+{{- if .Values.postgresql.enabled }}
+# In-cluster PostgreSQL for dev: a server used only by the weather service (database per
+# service). The image itself creates the user and database from POSTGRES_USER / POSTGRES_DB on
+# the first start, so no init script is needed.
+
+# Service: a stable name for the database, "<release>-postgresql:5432" (e.g. weather-postgresql).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-postgresql
+  labels:
+    {{- include "weather.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "weather.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+---
+# StatefulSet instead of Deployment: made for apps that keep data. Its pod has a fixed name
+# (weather-postgresql-0), and each pod gets its OWN volume that stays attached to that name,
+# so a restarted or rescheduled pod finds its data again.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-postgresql
+  labels:
+    {{- include "weather.labels" . | nindent 4 }}
+    app.kubernetes.io/component: database
+spec:
+  serviceName: {{ .Release.Name }}-postgresql
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "weather.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: database
+  template:
+    metadata:
+      labels:
+        {{- include "weather.labels" . | nindent 8 }}
+        app.kubernetes.io/component: database
+    spec:
+      # No runAsNonRoot here: the official postgres image starts as root only to fix the
+      # owner of the data folder, then switches to its "postgres" user by itself.
+      containers:
+        - name: postgresql
+          image: {{ .Values.postgresql.image }}
+          env:
+            - name: POSTGRES_USER
+              value: weather
+            - name: POSTGRES_DB
+              value: weather
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-db
+                  key: POSTGRES_PASSWORD
+            # Database files in a SUBFOLDER of the volume: some volume types (e.g. Azure disks)
+            # contain a "lost+found" folder, and PostgreSQL refuses to start in a non-empty folder.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          # Ready = accepts connections over TCP. During the first start PostgreSQL listens only
+          # on a local socket until its init is done, so -h 127.0.0.1 fails until then.
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "weather", "-d", "weather"]
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  # One PersistentVolumeClaim ("I need a disk of this size") per pod, named data-<pod name>.
+  # On kind the default StorageClass creates it as a folder on the node; on AKS, an Azure disk.
+  # helm uninstall does NOT delete it, so the data survives a reinstall.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "weather.selectorLabels" . | nindent 10 }}
+          app.kubernetes.io/component: database
+      spec:
+        accessModes: ["ReadWriteOnce"]   # mounted by one node at a time
+        resources:
+          requests:
+            storage: {{ .Values.postgresql.storage }}
+{{- end }}

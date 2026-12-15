@@ -1,0 +1,45 @@
+# Values for production on AKS, namespace "prod" (overrides values.yaml).
+# Used by the CI/CD pipeline (.github/workflows/ci-cd.yml), which also sets the image and,
+# for now, the password of the in-cluster database:
+#
+#   helm upgrade --install weather helm -f helm/values-prod.yaml -n prod \
+#     --set image.repository=<acr>.azurecr.io/hiking-weather --set image.tag=<commit SHA> \
+#     --set postgresql.auth.password=<GitHub environment secret WEATHER_DB_PASSWORD>
+
+# Two pods: if one crashes or is being replaced, the other keeps serving.
+# (On the very first install both run the migrations at the same time; one may fail and is
+# simply restarted by Kubernetes, then finds the schema up to date. Later rolling updates
+# start one new pod at a time.)
+replicaCount: 2
+
+image:
+  # repository and tag: set by CI with --set (see above).
+  # Every build has a new tag (commit SHA), so a tag never changes: download it only once.
+  pullPolicy: IfNotPresent
+
+# Requests: what the scheduler reserves on a node for the pod (used to decide where it fits).
+# Limits: the most it may use. Over the memory limit the container is killed (OOMKilled);
+# over a CPU limit it would only be slowed down, so we set no CPU limit.
+resources:
+  requests:
+    cpu: 50m          # 5 % of one CPU core
+    memory: 128Mi
+  limits:
+    memory: 256Mi
+
+config:
+  logLevel: INFO
+
+# TEMPORARY (until Phase 3, like the catalog): PostgreSQL runs inside the cluster in prod too,
+# on a small Azure disk (no backups, no high availability). For a cache that's an acceptable
+# risk: losing it only means the next requests ask Open-Meteo again.
+# TODO Phase 3: set enabled: false. The service then uses Azure Database for PostgreSQL through
+# the Secret below, and CI stops passing postgresql.auth.password.
+postgresql:
+  enabled: true
+
+database:
+  # Used only when postgresql.enabled is false (from Phase 3): a Secret, created by us and not
+  # by Helm (so the password never passes through git or CI logs), with the key DATABASE_URL:
+  #   kubectl -n prod create secret generic db-weather --from-literal=DATABASE_URL='postgresql+psycopg://...'
+  existingSecret: db-weather

@@ -1,0 +1,24 @@
+# Values for the local kind cluster (overrides values.yaml).
+#
+#   helm upgrade --install weather ./helm -f helm/values-dev.yaml \
+#     --set postgresql.auth.password=<password> -n dev --create-namespace
+#
+# The image is built on the laptop and copied into kind with
+#   kind load docker-image hiking-weather:dev --name rso
+
+replicaCount: 1
+
+image:
+  repository: hiking-weather
+  tag: dev
+  # Never download: the image must come from "kind load". If you forget it, the pod shows the
+  # clear error "ErrImageNeverPull" instead of a confusing failed download from Docker Hub.
+  pullPolicy: Never
+
+# A throwaway PostgreSQL in the cluster (the password comes from --set, see above).
+postgresql:
+  enabled: true
+
+# More logs (every cache hit). The other settings keep their defaults from values.yaml.
+config:
+  logLevel: DEBUG

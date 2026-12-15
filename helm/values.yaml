@@ -1,0 +1,64 @@
+# Default values of the chart. Every value the templates use is listed here, with a comment.
+# values-dev.yaml / values-prod.yaml override only what is different in that environment;
+# --set on the command line overrides everything (e.g. CI: --set image.tag=<commit SHA>).
+
+# Number of pods running the service.
+replicaCount: 1
+
+image:
+  # Image name without the tag. dev: the local image; prod: <acr>.azurecr.io/hiking-weather
+  repository: hiking-weather
+  # Image tag. dev: "dev"; prod: the git commit SHA, set by the CI pipeline.
+  tag: dev
+  # When the node downloads the image:
+  #   IfNotPresent = only if the node doesn't have this name:tag yet (right for prod, where
+  #                  every build gets a new tag, so a tag never changes its content)
+  #   Never        = never, the image must already be on the node (kind: "kind load")
+  #   Always       = check the registry on every pod start
+  pullPolicy: IfNotPresent
+
+# Non-secret settings of the service, written into a ConfigMap (templates/configmap.yaml) and
+# read by the app from /config/app.yaml. All settings: README -> Configuration.
+config:
+  # DEBUG, INFO, WARNING or ERROR. DEBUG also logs every cache hit.
+  logLevel: INFO
+  openMeteo:
+    # Open-Meteo's forecast endpoint (free, no API key for non-commercial use).
+    url: https://api.open-meteo.com/v1/forecast
+    # How long to wait for Open-Meteo (seconds); slower = 503 WEATHER_UNAVAILABLE.
+    timeoutSeconds: 5
+  # How long a fetched forecast is reused before Open-Meteo is asked again (0 = always ask).
+  cacheTtlMinutes: 180
+  # Forecasts for today .. today + this many days (0-15); other days answer "available": false.
+  forecastMaxDays: 14
+
+# CPU/memory for the app container. {} = no requests/limits (fine on a laptop).
+# Example (values-prod.yaml): {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 256Mi}}
+resources: {}
+
+# Where the service gets its database (the DATABASE_URL environment variable):
+#   1. postgresql.enabled: true  -> a PostgreSQL server run by this chart (dev/kind)
+#   2. database.existingSecret   -> a Secret created outside Helm with key DATABASE_URL (prod)
+#   3. neither                   -> no database: the forecast cache is kept in memory
+# With a database, the pod first runs the migrations in an initContainer.
+
+# 1. PostgreSQL inside the cluster, only for this service. For dev: one pod, data on a small
+#    volume of the cluster. Never for real users (no backups, no high availability).
+postgresql:
+  enabled: false
+  # Plain PostgreSQL (no PostGIS: the weather service stores no geometry).
+  image: postgres:16
+  auth:
+    # Password of the database user "weather". No default, because passwords never go into git:
+    #   helm upgrade --install ... --set postgresql.auth.password=<password>
+    # Always pass the same one: PostgreSQL stores it on the first start, and a different one
+    # later means "password authentication failed". It goes into DATABASE_URL as-is, so avoid
+    # the characters @ : / ? # %.
+    password: ""
+  # Size of the volume holding the database files.
+  storage: 1Gi
+
+database:
+  # 2. Name of an existing Secret (same namespace) with the key DATABASE_URL. Used only when
+  #    postgresql.enabled is false.
+  existingSecret: ""
