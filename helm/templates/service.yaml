@@ -1,0 +1,23 @@
+# Service: one stable name and IP in front of the weather service pods (pods come and go, and every
+# new pod gets a new IP). Other pods call http://weather:8000 (cluster DNS resolves the name);
+# the Service forwards each request to one of the Ready pods matching the selector.
+apiVersion: v1
+kind: Service
+metadata:
+  # Must be "weather" (= the release name): the UI's nginx and later the other services and
+  # the gateway use this name.
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "weather.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  # ClusterIP: reachable only inside the cluster. From the laptop: kubectl port-forward.
+  type: ClusterIP
+  # Send traffic to pods that have ALL these labels (the Deployment's pods).
+  selector:
+    {{- include "weather.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  ports:
+    - name: http
+      port: 8000            # port of the Service (callers use weather:8000)
+      targetPort: http      # the container port named "http" (8000) in the pod

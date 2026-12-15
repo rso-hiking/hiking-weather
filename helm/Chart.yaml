@@ -1,0 +1,12 @@
+# Helm chart of the weather service: the Kubernetes objects it needs, as templates.
+# Same chart for every environment; the values files decide the differences
+# (values-dev.yaml for the local kind cluster, values-prod.yaml for AKS).
+apiVersion: v2                 # chart format of Helm 3 and 4
+name: weather
+description: Weather service of the hiking planner (forecasts from Open-Meteo, cached in its own database).
+type: application
+# Version of the chart itself: raise it when the templates change.
+version: 0.1.0
+# Version of the app this chart deploys (informational; shown in "helm list").
+# The image that actually runs is chosen by image.tag in the values.
+appVersion: "0.1.0"

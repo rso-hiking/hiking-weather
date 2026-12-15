@@ -1,0 +1,19 @@
+# ConfigMap: the NON-secret settings of the weather service, as the file app.yaml. The Deployment mounts
+# it at /config/app.yaml, where app/config.py reads it (R14). Secrets (DATABASE_URL) are NOT in
+# here: they come from a Secret, as environment variables.
+# Change a value with e.g.  helm upgrade ... --set config.logLevel=DEBUG
+# (the checksum annotation in deployment.yaml then restarts the pods, so they read the new file).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-config
+  labels:
+    {{- include "weather.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+data:
+  app.yaml: |
+    log_level: {{ .Values.config.logLevel | quote }}
+    open_meteo_url: {{ .Values.config.openMeteo.url | quote }}
+    open_meteo_timeout_seconds: {{ .Values.config.openMeteo.timeoutSeconds }}
+    cache_ttl_minutes: {{ .Values.config.cacheTtlMinutes }}
+    forecast_max_days: {{ .Values.config.forecastMaxDays }}

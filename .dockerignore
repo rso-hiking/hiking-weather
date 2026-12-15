@@ -1,0 +1,21 @@
+# Files Docker must NOT send into the build (smaller/faster builds, no secrets in the image).
+
+# Local config and secrets
+.env
+.env.*
+
+# Local virtual environment (built for this laptop; the image creates its own)
+.venv/
+
+# Git history and caches
+.git/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Not needed to run the service
+tests/
+helm/
+Dockerfile
+.dockerignore

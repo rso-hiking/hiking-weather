@@ -1,0 +1,140 @@
+# CI/CD for the weather service.
+#
+# Every push to main/dev and every pull request runs the "test" job: lint, unit tests and a lint
+# of the Helm chart. A push to main (in practice: a merged pull request dev -> main) then also
+# runs "deploy-prod": build the image, push it to our Azure Container Registry (ACR) and deploy
+# it to the AKS namespace "prod" with Helm. A deploy only happens if the tests passed.
+#
+# The image tag is the commit SHA, so we always know which code runs in prod, and a rollback is
+# a redeploy of an older SHA (or "helm rollback weather <revision> -n prod").
+#
+# Azure login uses OIDC: GitHub gives the job a short-lived token, and Azure trusts it because
+# the managed identity "hiking-ci" has a federated credential for exactly this repo + the
+# environment "prod". No Azure password is stored in GitHub.
+#
+# Needs (set up once, see README -> CI/CD):
+#   org secrets:    AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#   org variables:  ACR_NAME, AKS_RESOURCE_GROUP, AKS_CLUSTER_NAME
+#   environment "prod" secret: WEATHER_DB_PASSWORD (temporary in-cluster PostgreSQL, until Phase 3)
+
+name: weather CI/CD
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  # "Run workflow" button in the Actions tab. Run from main = redeploy the latest main.
+  workflow_dispatch:
+
+# Default rights of the job token: only read the repository.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.0" # the same uv as locally and in the Dockerfile
+
+      - name: Install dependencies (exactly as in uv.lock)
+        run: uv sync --frozen
+
+      - name: Lint and check formatting
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      # Database (integration) tests are skipped: they need TEST_DATABASE_URL.
+      - name: Unit tests
+        run: uv run pytest
+
+      # The API description (R5) as a downloadable file: Actions tab -> the run -> Artifacts.
+      - name: Export the OpenAPI document
+        run: uv run python -m scripts.export_openapi openapi.json
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openapi
+          path: openapi.json
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2 # the same Helm as locally
+
+      # The password is only a placeholder: the chart requires one when postgresql.enabled is true.
+      - name: Lint the Helm chart (dev and prod values)
+        run: |
+          helm lint helm -f helm/values-dev.yaml --set postgresql.auth.password=lint
+          helm lint helm -f helm/values-prod.yaml --set postgresql.auth.password=lint
+
+  deploy-prod:
+    needs: test
+    # Pull requests have a ref like refs/pull/12/merge, so this means: push to main, or a manual
+    # run on main. The "prod" environment also allows only the main branch (GitHub setting).
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Part of the OIDC token ("...:environment:prod"); Azure checks it. Also unlocks the
+    # environment's secrets (WEATHER_DB_PASSWORD).
+    environment: prod
+    # Never two deploys of the weather service at the same time (Helm would refuse the second one);
+    # a newer one waits for the running one to finish.
+    concurrency:
+      group: weather-deploy-prod
+      cancel-in-progress: false
+    permissions:
+      id-token: write # allows the job to request the OIDC token for the Azure login
+      contents: read
+    env:
+      IMAGE: ${{ vars.ACR_NAME }}.azurecr.io/hiking-weather
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to Azure (OIDC, no password)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # az acr login gives the local docker a short-lived token for ACR (the identity has AcrPush).
+      - name: Build the image and push it to ACR
+        run: |
+          az acr login --name "${{ vars.ACR_NAME }}"
+          docker build -t "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
+
+      # Writes a kubeconfig for the cluster (the identity has the AKS Cluster User role).
+      - name: Connect to the AKS cluster
+        uses: azure/aks-set-context@v5
+        with:
+          resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+
+      # install the first time, upgrade afterwards. --wait: succeed only when the new pods are
+      # Ready, so a broken release shows up as a failed job. 10 minutes, because the first
+      # install also downloads PostgreSQL and creates an Azure disk for the database.
+      # The secret goes in through an environment variable, not ${{ }} in the script, so it is
+      # never part of the script text (GitHub masks it in the logs either way).
+      - name: Deploy with Helm
+        env:
+          WEATHER_DB_PASSWORD: ${{ secrets.WEATHER_DB_PASSWORD }}
+        run: |
+          helm upgrade --install weather helm \
+            -f helm/values-prod.yaml \
+            --namespace prod --create-namespace \
+            --set image.repository="$IMAGE" \
+            --set image.tag="$TAG" \
+            --set postgresql.auth.password="$WEATHER_DB_PASSWORD" \
+            --wait --timeout 10m
+
+      - name: Show what is running
+        run: kubectl -n prod get pods,svc -l app.kubernetes.io/instance=weather
